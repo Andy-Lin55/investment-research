@@ -1,0 +1,15 @@
+[Unit]
+Description=Dispatch and check the Investment Research daily briefing
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+WorkingDirectory=/opt/investment-daily
+LoadCredential=github-token:/etc/investment-daily/github-token
+ExecStart=/usr/bin/python3 /opt/investment-daily/scripts/daily_briefing_dispatch.py
+TimeoutStartSec=70
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes

@@ -108,7 +108,7 @@ def job_fetch_and_parse() -> None:
     _run_local_collector(_job_fetch_and_parse, "公告抓取")
 
 
-def _job_fetch_and_parse(*, trigger_research: bool = True) -> None:
+def _job_fetch_and_parse(*, trigger_research: bool = True, report_date: str | None = None) -> None:
     logger.info("═" * 50)
     logger.info("📡 开始每日公告抓取任务")
     company_names: dict[str, str] = {}
@@ -118,7 +118,7 @@ def _job_fetch_and_parse(*, trigger_research: bool = True) -> None:
         return
 
     # 日常公告保留近3天；定期报告回溯7天，补回跨周末漏抓的披露。
-    today = beijing_date()
+    today = date.fromisoformat(report_date) if report_date else beijing_date()
     cutoff_date = (today - timedelta(days=3)).isoformat()
     periodic_cutoff_date = (today - timedelta(days=7)).isoformat()
     ordinary_health: dict[str, SourceHealth] = {}
@@ -129,7 +129,7 @@ def _job_fetch_and_parse(*, trigger_research: bool = True) -> None:
     # CNINFO 可能忽略日期过滤，合并前分别应用各自窗口。
     for ticker, ann_list in all_announcements.items():
         all_announcements[ticker] = [
-            a for a in ann_list if not a.get("date") or a["date"] >= cutoff_date
+            a for a in ann_list if not a.get("date") or cutoff_date <= a["date"] <= today.isoformat()
         ]
     for ticker in tickers:
         if ticker.endswith((".SH", ".SZ", ".BJ")):
@@ -143,7 +143,7 @@ def _job_fetch_and_parse(*, trigger_research: bool = True) -> None:
                 new_items = [
                     a for a in periodic
                     if (a.get("url") or (a.get("date"), a["title"])) not in existing
-                    and (not a.get("date") or a["date"] >= periodic_cutoff_date)
+                    and (not a.get("date") or periodic_cutoff_date <= a["date"] <= today.isoformat())
                 ]
                 all_announcements.setdefault(ticker, []).extend(new_items)
             except Exception as e:
@@ -254,7 +254,7 @@ def _is_expected_filing_gap(status: SourceHealth, complete_tickers: set[str]) ->
     return True
 
 
-def _job_fetch_filings() -> None:
+def _job_fetch_filings(*, report_date: str | None = None) -> None:
     logger.info("═" * 50)
     logger.info("📡 开始 HK/US 文件抓取任务")
     tickers = get_daily_tickers(strict=True)
@@ -265,7 +265,7 @@ def _job_fetch_filings() -> None:
 
     written = 0
     statuses = []
-    today = beijing_date()
+    today = date.fromisoformat(report_date) if report_date else beijing_date()
     for ticker in hk_us:
         status = SourceHealth("HK/US", ticker)
         statuses.append(status)
@@ -324,7 +324,7 @@ def _job_fetch_filings() -> None:
 
 # ── 每日 08:00 — 当日监控简报 ───────────────────────────────
 
-def _send_briefing(subject: str, body: str, today: str) -> None:
+def _send_briefing(subject: str, body: str, today: str, *, ledger=None) -> None:
     """
     发送每日简报，按优先级尝试：
       1. 飞书 webhook（FEISHU_WEBHOOK 已配置时）
@@ -336,6 +336,21 @@ def _send_briefing(subject: str, body: str, today: str) -> None:
         FEISHU_WEBHOOK, BRIEFING_TO_EMAIL,
         SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS, BRIEFING_FROM_EMAIL,
     )
+
+    if ledger is not None:
+        from scheduler.briefing_delivery import deliver_smtp
+        from scheduler.email_renderer import build_briefing_message
+
+        message = build_briefing_message(
+            subject, body, today, BRIEFING_FROM_EMAIL or SMTP_USER, BRIEFING_TO_EMAIL,
+        )
+        status = deliver_smtp(message, day=today, ledger=ledger, hostname=SMTP_HOST,
+                              port=SMTP_PORT, username=SMTP_USER, password=SMTP_PASS,
+                              recipient_key=os.environ.get("BRIEFING_RECIPIENT_KEY", ""))
+        if status == "accepted":
+            logger.info(f"SMTP 已接收日报 {today}")
+            return
+        raise RuntimeError(f"Daily briefing {today}: {status}")
 
     # ── 1. 飞书 Webhook ──────────────────────────────────────
     if FEISHU_WEBHOOK:
@@ -407,7 +422,8 @@ def job_daily_briefing() -> None:
         _job_daily_briefing()
 
 
-def _job_daily_briefing(*, preview_only: bool = False) -> None:
+def _job_daily_briefing(*, preview_only: bool = False, report_date: str | None = None,
+                        ledger=None, collection_complete: bool = True) -> None:
     logger.info("═" * 50)
     logger.info("📋 开始生成每日简报")
     from notion_sync.notion_client_wrapper import get_client
@@ -421,13 +437,14 @@ def _job_daily_briefing(*, preview_only: bool = False) -> None:
 
     from notion_sync.notion_client_wrapper import notion_request_with_retry
     client = get_client()
-    today = beijing_today()
+    current_day = beijing_today()
+    today = report_date or current_day
 
     # Include newly processed disclosures even when their publication date is earlier.
     try:
         events = fetch_briefing_events(
             lambda **kwargs: notion_request_with_retry(client.databases.query, **kwargs),
-            NOTION_EVENTS_DB_ID, today,
+            NOTION_EVENTS_DB_ID, today, **({"late": True} if today < current_day else {}),
         )
     except Exception as e:
         logger.error(f"简报查询 Notion 失败: {e}")
@@ -436,6 +453,12 @@ def _job_daily_briefing(*, preview_only: bool = False) -> None:
         return
 
     if not events:
+        if ledger is not None and not preview_only:
+            from scheduler.briefing_delivery import mark_empty
+
+            if not collection_complete:
+                raise RuntimeError("Cannot confirm an empty briefing while collection is incomplete")
+            mark_empty(today, ledger)
         logger.info(f"今日（{today}）无重要新闻或公司第一手披露，跳过简报")
         return
 
@@ -478,7 +501,10 @@ def _job_daily_briefing(*, preview_only: bool = False) -> None:
     # 3. 发送简报：Feishu → SMTP → Apple Mail（按优先级）
     event_total = getattr(material, "item_count", 0) or len(events)
     subject = f"📊 投研日报 {today}（{event_total} 条事件）"
-    _send_briefing(subject, briefing_body, today)
+    if ledger is None:
+        _send_briefing(subject, briefing_body, today)
+    else:
+        _send_briefing(subject, briefing_body, today, ledger=ledger)
 
 
 # ── 每日 08:15 — 个股新闻抓取 ───────────────────────────────
@@ -527,7 +553,7 @@ def _job_daily_news() -> None:
     job_daily_briefing()
 
 
-def _job_daily_news_a_share() -> None:
+def _job_daily_news_a_share(*, report_date: str | None = None) -> None:
     """仅抓取 A 股（AKShare）新闻，不触发简报，供 GitHub Actions 并行调用"""
     logger.info("═" * 50)
     logger.info("📰 开始 A 股新闻抓取（AKShare）")
@@ -541,7 +567,7 @@ def _job_daily_news_a_share() -> None:
 
     for ticker in tickers:
         try:
-            news_list = fetch_news_for_ticker(ticker)
+            news_list = fetch_news_for_ticker(ticker, as_of=date.fromisoformat(report_date)) if report_date else fetch_news_for_ticker(ticker)
             for parsed_data in news_list:
                 source_url = parsed_data.get("source_url", "")
                 event_type = parsed_data.get("event_type", "新闻资讯")
@@ -567,7 +593,7 @@ def job_daily_news_us() -> None:
         _job_daily_news_us()
 
 
-def _job_daily_news_us() -> None:
+def _job_daily_news_us(*, report_date: str | None = None) -> None:
     """仅跑美股 Finnhub 新闻（无 AKShare 依赖，适合境外云端运行）"""
     logger.info("═" * 50)
     logger.info("📰 开始美股新闻抓取（Finnhub）")
@@ -583,7 +609,7 @@ def _job_daily_news_us() -> None:
     written = skipped = failed = 0
     for ticker in us_tickers:
         try:
-            news_list = fetch_us_news(ticker)
+            news_list = fetch_us_news(ticker, as_of=date.fromisoformat(report_date)) if report_date else fetch_us_news(ticker)
             for parsed_data in news_list:
                 source_url = parsed_data.get("source_url", "")
                 event_type = parsed_data.get("event_type", "新闻资讯")

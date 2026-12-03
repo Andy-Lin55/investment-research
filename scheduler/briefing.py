@@ -18,7 +18,7 @@ def beijing_today(now: datetime | None = None) -> str:
     return now.astimezone(ZoneInfo("Asia/Shanghai")).date().isoformat()
 
 
-def fetch_briefing_events(query, database_id: str, today: str) -> list[dict]:
+def fetch_briefing_events(query, database_id: str, today: str, *, late: bool = False) -> list[dict]:
     start = datetime.fromisoformat(today).replace(tzinfo=ZoneInfo("Asia/Shanghai"))
     end = start + timedelta(days=1)
     query_filter = {"and": [
@@ -29,6 +29,8 @@ def fetch_briefing_events(query, database_id: str, today: str) -> list[dict]:
         ]},
         {"timestamp": "created_time", "created_time": {"before": end.isoformat()}},
     ]}
+    if late:
+        query_filter = {"or": [query_filter, {"property": "EventDate", "date": {"equals": today}}]}
     events = []
     seen = set()
     cursor = None

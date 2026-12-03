@@ -57,7 +57,7 @@ def _to_parsed_data(
 
 # ── A股新闻（AKShare 东方财富）────────────────────────────────
 
-def fetch_a_share_news(ticker: str) -> list[dict]:
+def fetch_a_share_news(ticker: str, *, as_of: date | None = None) -> list[dict]:
     """
     拉取 A 股个股新闻（全量，不限条数）
     ticker: "601318.SH" 格式
@@ -66,7 +66,7 @@ def fetch_a_share_news(ticker: str) -> list[dict]:
     import akshare as ak
 
     symbol_6 = ticker.split(".")[0]
-    today = date.today().isoformat()
+    today = (as_of or date.today()).isoformat()
 
     try:
         df = ak.stock_news_em(symbol=symbol_6)
@@ -78,7 +78,7 @@ def fetch_a_share_news(ticker: str) -> list[dict]:
         return []
 
     # 只保留近2天的新闻（AKShare 返回全量历史，无法通过参数过滤）
-    cutoff = (date.today() - timedelta(days=2)).isoformat()
+    cutoff = ((as_of or date.today()) - timedelta(days=2)).isoformat()
     seen_urls: set[str] = set()
     results = []
     for _, row in df.iterrows():
@@ -94,7 +94,7 @@ def fetch_a_share_news(ticker: str) -> list[dict]:
         pub_date = pub_raw[:10] if pub_raw else today
 
         # 过滤历史新闻 + 批内 URL 去重
-        if pub_date < cutoff:
+        if pub_date < cutoff or (as_of and pub_date > today):
             continue
         if url in seen_urls:
             continue
@@ -144,7 +144,7 @@ def _batch_relevance_filter(
 
 # ── 美股新闻（Finnhub + LLM 批量相关性过滤）─────────────────
 
-def fetch_us_news(ticker: str) -> list[dict]:
+def fetch_us_news(ticker: str, *, as_of: date | None = None) -> list[dict]:
     """
     拉取美股个股新闻（今天，不限条数）。
     用 glm-5.1-free 批量过滤无关新闻（1 次 LLM 调用/ticker）。
@@ -163,14 +163,15 @@ def fetch_us_news(ticker: str) -> list[dict]:
     except Exception:
         pass
 
-    today = date.today().isoformat()
-    raw = get_company_news(ticker, days=1)
+    today = (as_of or date.today()).isoformat()
+    raw = get_company_news(ticker, days=1, as_of=as_of) if as_of else get_company_news(ticker, days=1)
 
     # 收集所有有效条目
     items = [
         it for it in raw
         if str(it.get("headline", "") or "").strip()
         and str(it.get("url", "") or "").strip()
+        and (not as_of or not it.get("datetime") or str(it["datetime"])[:10] <= today)
     ]
 
     if not items:
@@ -201,13 +202,13 @@ def fetch_us_news(ticker: str) -> list[dict]:
 
 # ── 统一入口 ─────────────────────────────────────────────────
 
-def fetch_news_for_ticker(ticker: str) -> list[dict]:
+def fetch_news_for_ticker(ticker: str, *, as_of: date | None = None) -> list[dict]:
     """按市场分发，返回当日全量新闻的 parsed_data 列表"""
     market = _detect_market(ticker)
     if market == "A股":
-        return fetch_a_share_news(ticker)
+        return fetch_a_share_news(ticker, as_of=as_of) if as_of else fetch_a_share_news(ticker)
     elif market == "美股":
-        return fetch_us_news(ticker)
+        return fetch_us_news(ticker, as_of=as_of) if as_of else fetch_us_news(ticker)
     else:
         # 港股暂无稳定源
         return []

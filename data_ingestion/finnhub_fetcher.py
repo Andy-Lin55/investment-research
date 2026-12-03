@@ -6,7 +6,7 @@ Finnhub 免费 API — US/HK 股票分析师共识、EPS 超预期、公司新�
 from __future__ import annotations
 
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
 import requests
@@ -91,15 +91,15 @@ def get_earnings_surprises(ticker: str, limit: int = 4) -> list[dict]:
     return result
 
 
-def get_company_news(ticker: str, days: int = 7) -> list[dict]:
+def get_company_news(ticker: str, days: int = 7, *, as_of: date | None = None) -> list[dict]:
     """
     公司新闻（最近 days 天）
     Returns: [{headline, summary, datetime (ISO string), url, source}, ...]
     """
     symbol = _normalize_ticker(ticker)
-    now = datetime.now(timezone.utc)
-    date_from = (now - timedelta(days=days)).strftime("%Y-%m-%d")
-    date_to = now.strftime("%Y-%m-%d")
+    end = as_of or datetime.now(timezone.utc).date()
+    date_from = (end - timedelta(days=days)).isoformat()
+    date_to = end.isoformat()
 
     data = _get("/company-news", {"symbol": symbol, "from": date_from, "to": date_to})
     if not data or not isinstance(data, list):

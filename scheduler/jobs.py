@@ -345,7 +345,8 @@ def _send_briefing(subject: str, body: str, today: str, *, ledger=None) -> None:
             subject, body, today, BRIEFING_FROM_EMAIL or SMTP_USER, BRIEFING_TO_EMAIL,
         )
         status = deliver_smtp(message, day=today, ledger=ledger, hostname=SMTP_HOST,
-                              port=SMTP_PORT, username=SMTP_USER, password=SMTP_PASS)
+                              port=SMTP_PORT, username=SMTP_USER, password=SMTP_PASS,
+                              recipient_key=os.environ.get("BRIEFING_RECIPIENT_KEY", ""))
         if status == "accepted":
             logger.info(f"SMTP 已接收日报 {today}")
             return

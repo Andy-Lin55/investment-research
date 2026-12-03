@@ -146,6 +146,7 @@ jobs:
     if: ${{ !cancelled() && needs.preflight.outputs.run == 'true' }}
     env:
       BRIEFING_STATE_TOKEN: ${{ github.token }}
+      BRIEFING_RECIPIENT_KEY: ${{ secrets.BRIEFING_RECIPIENT_KEY }}
       BRIEFING_COLLECTION_COMPLETE: ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'skipped') }}
       SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
       SMTP_HOST: ${{ secrets.SMTP_HOST }}

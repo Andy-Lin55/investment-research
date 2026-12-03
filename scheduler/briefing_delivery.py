@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import base64
-from datetime import date
+from datetime import date, datetime, timezone
 from email.utils import getaddresses
 import hashlib
 import hmac
@@ -44,7 +44,8 @@ class DeliveryLedger:
         return json.loads(base64.b64decode(contents["content"])), contents["sha"]
 
     def write(self, day: str, record: dict, previous_sha: str | None) -> str:
-        content = base64.b64encode(json.dumps(record, sort_keys=True).encode()).decode()
+        stamped = {**record, "updated_at": datetime.now(timezone.utc).isoformat()}
+        content = base64.b64encode(json.dumps(stamped, sort_keys=True).encode()).decode()
         body = {"branch": BRANCH, "message": f"Daily briefing {day}", "content": content}
         if previous_sha is not None:
             body["sha"] = previous_sha
@@ -60,15 +61,17 @@ def should_run(record: dict | None) -> bool:
 
 
 def deliver_smtp(message, *, day: str, ledger: DeliveryLedger, hostname: str, port: int,
-                 username: str, password: str) -> str:
+                 username: str, password: str, recipient_key: str) -> str:
     """Claim before SMTP submission and persist only opaque per-recipient identifiers."""
     record, version = ledger.read(day)
     if not should_run(record):
         return record["status"]
+    if not recipient_key:
+        raise ValueError("BRIEFING_RECIPIENT_KEY is required")
     addresses = {}
     for _, address in getaddresses(message.get_all("To", [])):
         if address:
-            key = hmac.new(password.encode(), f"{day}:{address.casefold()}".encode(), hashlib.sha256).hexdigest()
+            key = hmac.new(recipient_key.encode(), f"{day}:{address.casefold()}".encode(), hashlib.sha256).hexdigest()
             addresses[key] = address
     if not addresses:
         raise ValueError("No SMTP recipients configured")
@@ -81,6 +84,9 @@ def deliver_smtp(message, *, day: str, ledger: DeliveryLedger, hostname: str, po
         "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
     }
 
+    if "Message-ID" in message:
+        del message["Message-ID"]
+    message["Message-ID"] = f"<investment-briefing-{day}-{run['run_id']}-{run['run_attempt']}@investment-research.github>"
     with smtplib.SMTP_SSL(hostname, port, timeout=30) as smtp:
         smtp.login(username, password)
         try:

@@ -41,7 +41,7 @@ def delivery(monkeypatch):
 
     def send():
         return deliver_smtp(message, day="2026-12-02", ledger=ledger, hostname="smtp.example.com",
-                            port=465, username="sender", password="test")
+                            port=465, username="sender", password="test", recipient_key="test-hmac-key")
 
     return ledger, smtp, send
 

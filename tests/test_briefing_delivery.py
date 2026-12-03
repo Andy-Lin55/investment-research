@@ -1,5 +1,6 @@
 from datetime import time
 from email.message import EmailMessage
+import json
 import smtplib
 from unittest.mock import MagicMock
 
@@ -7,6 +8,7 @@ import pytest
 
 from scheduler import briefing_delivery, briefing
 from scheduler.briefing_delivery import DeliveryConflict, deliver_smtp, should_run
+from scripts import daily_briefing_dispatch
 from scripts.daily_briefing_dispatch import decision
 
 
@@ -115,3 +117,24 @@ def test_dispatch_respects_run_state_and_deadline():
     assert decision(time(8, 45), "sending", []) == "reconcile"
     assert decision(time(9, 30), None, []) == "missed"
     assert decision(time(9, 30), "accepted", []) == "done"
+
+
+def test_scheduler_mints_a_new_repository_scoped_token_for_each_call(tmp_path, monkeypatch):
+    config = {"client_id": "Iv1.example", "installation_id": 18}
+    (tmp_path / "github-app.json").write_text(json.dumps(config), encoding="utf-8")
+    monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(tmp_path))
+    jwt = MagicMock(return_value="app-jwt")
+    monkeypatch.setattr(daily_briefing_dispatch, "app_jwt", jwt)
+    post = MagicMock()
+    post.return_value.json.side_effect = [{"token": "first"}, {"token": "second"}]
+    monkeypatch.setattr(daily_briefing_dispatch.requests, "post", post)
+
+    assert daily_briefing_dispatch.state_token() == "first"
+    assert daily_briefing_dispatch.state_token() == "second"
+    assert post.call_count == 2
+    assert post.call_args.args == ("https://api.github.com/app/installations/18/access_tokens",)
+    assert post.call_args.kwargs["json"] == {
+        "repositories": ["investment-research"],
+        "permissions": {"actions": "write", "contents": "read"},
+    }
+    jwt.assert_called_with("Iv1.example", tmp_path / "github-app.pem")

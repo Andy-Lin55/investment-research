@@ -76,8 +76,12 @@ def poll(now: datetime, *, ref: str, dry_run: bool) -> int:
         raise RuntimeError("Run listing incomplete")
     runs = [run for run in result["workflow_runs"] if run["display_title"] == title]
     action = decision(now.time(), status, runs)
+    latest = runs[0] if runs else {}
     print(f"{now.isoformat()} report_date={day} status={status or 'new'} "
-          f"runs={len(runs)} action={action} dry_run={dry_run}", flush=True)
+          f"runs={len(runs)} github_run={latest.get('id', '-')} "
+          f"github_status={latest.get('status', 'not_started')} "
+          f"github_conclusion={latest.get('conclusion') or '-'} "
+          f"action={action} dry_run={dry_run}", flush=True)
     if action == "dispatch" and not dry_run:
         dispatch(ledger, day, ref, preview=False)
     return int(action in {"missed", "overdue", "reconcile"})

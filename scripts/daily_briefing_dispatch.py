@@ -22,6 +22,22 @@ RETRY = time(7, 30)
 ALERT = time(8, 45)
 DEADLINE = time(9, 30)
 DONE = {"accepted", "no_events"}
+WORKFLOW_API = f"https://api.github.com/repos/{REPOSITORY}/actions/workflows/{WORKFLOW}"
+
+
+def state_token() -> str:
+    credential_dir = os.environ.get("CREDENTIALS_DIRECTORY")
+    if credential_dir:
+        return (Path(credential_dir) / "github-token").read_text(encoding="utf-8").strip()
+    return os.environ["BRIEFING_STATE_TOKEN"]
+
+
+def dispatch(ledger: DeliveryLedger, day: str, ref: str, *, preview: bool) -> None:
+    response = requests.post(
+        f"{WORKFLOW_API}/dispatches", headers=ledger.headers, timeout=15,
+        json={"ref": ref, "inputs": {"report_date": day, "preview_only": str(preview).lower()}},
+    )
+    response.raise_for_status()
 
 
 def decision(when: time, delivery: str | None, runs: list[dict]) -> str:
@@ -44,15 +60,14 @@ def poll(now: datetime, *, ref: str, dry_run: bool) -> int:
     day = now.date().isoformat()
     if now.weekday() >= 5:
         return 0
-    ledger = DeliveryLedger(REPOSITORY, os.environ["BRIEFING_STATE_TOKEN"])
+    ledger = DeliveryLedger(REPOSITORY, state_token())
     state, _ = ledger.read(day)
     status = state.get("status") if state else None
 
-    url = f"https://api.github.com/repos/{REPOSITORY}/actions/workflows/{WORKFLOW}"
     title = f"Daily briefing {day}"
     # Bound the search by creation date as well as the dated workflow title.
     created = now.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc).isoformat()
-    page = requests.get(f"{url}/runs", headers=ledger.headers,
+    page = requests.get(f"{WORKFLOW_API}/runs", headers=ledger.headers,
                         params={"created": f">={created}", "event": "workflow_dispatch",
                                 "branch": ref, "per_page": 100}, timeout=15)
     page.raise_for_status()
@@ -64,20 +79,24 @@ def poll(now: datetime, *, ref: str, dry_run: bool) -> int:
     print(f"{now.isoformat()} report_date={day} status={status or 'new'} "
           f"runs={len(runs)} action={action} dry_run={dry_run}", flush=True)
     if action == "dispatch" and not dry_run:
-        response = requests.post(
-            f"{url}/dispatches", headers=ledger.headers, timeout=15,
-            json={"ref": ref, "inputs": {"report_date": day, "preview_only": "false"}},
-        )
-        response.raise_for_status()
+        dispatch(ledger, day, ref, preview=False)
     return int(action in {"missed", "overdue", "reconcile"})
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--dry-run", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true")
+    mode.add_argument("--preview", action="store_true")
     parser.add_argument("--ref", default="main")
     args = parser.parse_args()
-    return poll(datetime.now(ASIA_SHANGHAI), ref=args.ref, dry_run=args.dry_run)
+    now = datetime.now(ASIA_SHANGHAI)
+    if args.preview:
+        day = now.date().isoformat()
+        dispatch(DeliveryLedger(REPOSITORY, state_token()), day, args.ref, preview=True)
+        print(f"{now.isoformat()} dispatched preview report_date={day} ref={args.ref}", flush=True)
+        return 0
+    return poll(now, ref=args.ref, dry_run=args.dry_run)
 
 
 if __name__ == "__main__":

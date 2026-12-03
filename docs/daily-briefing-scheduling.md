@@ -6,22 +6,17 @@
 
 1. 将待发布分支跑一次预览。确认日期、生成结果、五个业务 job 和发送跳过日志。
 2. 创建独立 Git 分支 daily-briefing-delivery，备妥一份仅限本仓库的 Actions 读写凭据，并在独立调度主机上存为 BRIEFING_STATE_TOKEN。工作流自身使用 GitHub 提供的短期令牌。设置独立随机仓库密钥 BRIEFING_RECIPIENT_KEY，用来生成可重复核对的收件人标识。发送记录仅保留日期、运行编号、状态与不含地址的收件人标识。
-3. 在独立主机用 --dry-run 确认读到运行列表和状态分支。用预览验证主机上的凭据可以触发 GitHub。正式切换前确认原有日报没有排队或运行，登记切换当天已发的日报。
+3. 在 VPS 上用 `--dry-run` 确认读到运行列表和状态分支。再用 `--preview --ref codex/reliable-daily-briefing` 验证该凭据可以触发 GitHub。正式切换前确认原有日报没有排队或运行，登记切换当天已发的日报。
 4. 合并后启用独立时钟。原生 GitHub schedule 入口随该版本去除。
 5. 连续五个工作日记录调度时间、GitHub 开始时间、SMTP 接收时间及重复发送次数。Google API 及 SMTP 实际故障仍可能影响送达。
 
 ## 独立主机
 
-安装 Python 3.11 和 requests。设置 BRIEFING_STATE_TOKEN 后，在 UTC 时区执行下面的 cron。星期编号按 cron 规则。首次部署先加 --dry-run。
+使用 Python 3.11 或更新版本和 requests。把 `scripts/daily_briefing_dispatch.py` 与 `scheduler/briefing_delivery.py` 安装到 `/opt/investment-daily` 的相应目录。凭据存在 `/etc/investment-daily/github-token`，归 root 所有，权限为 0600。将 `deploy/daily-briefing` 下两个 systemd 文件装入 `/etc/systemd/system`。systemd 将凭据交给专用进程，并串行执行检查。
 
-```cron
-53 20 * * 0-4 /opt/investment-daily/poll
-30,45 23 * * 0-4 /opt/investment-daily/poll
-0,15,30,45 0 * * 1-5 /opt/investment-daily/poll
-0,15,30 1 * * 1-5 /opt/investment-daily/poll
-```
+定时器使用北京时间，周一至周五 04:53 发起，05:00 到 09:30 每隔 15 分钟检查。已开始、已发送和发送结果待核对的日报会按记录处理。07:30 后可补触发一次。08:45 起，脚本把未提交状态作为失败写入 systemd 日志，09:30 记录未达到目标。接入既有告警通道时可订阅 `investment-daily.service` 的失败。SMTP 接收代表邮件服务器已接受提交，收件箱送达需查收件端。
 
-poll 是运维入口，使用文件锁串行执行同一主机的检查。它应从主机密钥配置加载 BRIEFING_STATE_TOKEN，调用 `python3 scripts/daily_briefing_dispatch.py`，并把非零退出转发给既有告警通道。脚本在 08:45 汇报未发送状态，09:30 标记未达到目标。SMTP 接收代表邮件服务器已接受提交，收件箱送达需查收件端。
+完成预览和正式切换的检查后，用 `systemctl enable --now investment-daily.timer` 启用。使用 `systemctl list-timers investment-daily.timer` 和 `journalctl -u investment-daily.service` 核对触发和结果。
 
 ## 补跑与核对
 

@@ -7,6 +7,8 @@ on:
       - 'data_ingestion/**'
       - 'notion_sync/**'
       - 'scheduler/**'
+      - 'scripts/daily_briefing_dispatch.py'
+      - '.github/workflows/daily_hk_us.yml'
       - 'tests/**'
       - 'requirements.txt'
       - '.github/workflows/daily_regression.yml'

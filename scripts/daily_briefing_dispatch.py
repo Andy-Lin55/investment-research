@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Run from an independent host on the Beijing trading-week schedule."""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, time, timezone
+import os
+from pathlib import Path
+import sys
+from zoneinfo import ZoneInfo
+
+import requests
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scheduler.briefing_delivery import DeliveryLedger
+
+REPOSITORY = "Andy-Lin55/investment-research"
+WORKFLOW = "daily_hk_us.yml"
+ASIA_SHANGHAI = ZoneInfo("Asia/Shanghai")
+START = time(4, 53)
+RETRY = time(7, 30)
+ALERT = time(8, 45)
+DEADLINE = time(9, 30)
+DONE = {"accepted", "no_events"}
+
+
+def decision(when: time, delivery: str | None, runs: list[dict]) -> str:
+    if delivery in DONE:
+        return "done"
+    if when >= DEADLINE:
+        return "missed"
+    if delivery == "sending":
+        return "reconcile" if when >= ALERT else "wait"
+    if any(run["status"] != "completed" for run in runs):
+        return "overdue" if when >= ALERT else "wait"
+    if when < START:
+        return "wait"
+    if not runs or (when >= RETRY and len(runs) < 2):
+        return "dispatch" if when < ALERT else "overdue"
+    return "overdue" if when >= ALERT else "wait"
+
+
+def poll(now: datetime, *, ref: str, dry_run: bool) -> int:
+    day = now.date().isoformat()
+    if now.weekday() >= 5:
+        return 0
+    ledger = DeliveryLedger(REPOSITORY, os.environ["BRIEFING_STATE_TOKEN"])
+    state, _ = ledger.read(day)
+    status = state.get("status") if state else None
+
+    url = f"https://api.github.com/repos/{REPOSITORY}/actions/workflows/{WORKFLOW}"
+    title = f"Daily briefing {day}"
+    # Bound the search by creation date as well as the dated workflow title.
+    created = now.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc).isoformat()
+    page = requests.get(f"{url}/runs", headers=ledger.headers,
+                        params={"created": f">={created}", "event": "workflow_dispatch",
+                                "branch": ref, "per_page": 100}, timeout=15)
+    page.raise_for_status()
+    result = page.json()
+    if result["total_count"] > len(result["workflow_runs"]):
+        raise RuntimeError("Run listing incomplete")
+    runs = [run for run in result["workflow_runs"] if run["display_title"] == title]
+    action = decision(now.time(), status, runs)
+    print(f"{now.isoformat()} report_date={day} status={status or 'new'} "
+          f"runs={len(runs)} action={action} dry_run={dry_run}", flush=True)
+    if action == "dispatch" and not dry_run:
+        response = requests.post(
+            f"{url}/dispatches", headers=ledger.headers, timeout=15,
+            json={"ref": ref, "inputs": {"report_date": day, "preview_only": "false"}},
+        )
+        response.raise_for_status()
+    return int(action in {"missed", "overdue", "reconcile"})
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--ref", default="main")
+    args = parser.parse_args()
+    return poll(datetime.now(ASIA_SHANGHAI), ref=args.ref, dry_run=args.dry_run)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

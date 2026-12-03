@@ -1,15 +1,24 @@
 name: Daily Pipeline
+run-name: Daily briefing ${{ inputs.report_date }}${{ inputs.preview_only && ' (preview)' || '' }}
 
 on:
-  schedule:
-    # UTC 周日至周四 20:53 = 北京周一至周五 04:53，避开整点调度高峰。
-    - cron: '53 20 * * 0-4'
   workflow_dispatch:
     inputs:
+      report_date:
+        description: 'Beijing report date (YYYY-MM-DD)'
+        type: string
+        required: true
       preview_only:
         description: 'Run collection and generate the briefing without delivering it'
         type: boolean
         default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-briefing-${{ inputs.preview_only && github.run_id || inputs.report_date }}
+  cancel-in-progress: false
 
 # 公共环境变量，所有 job 共享
 env:
@@ -21,101 +30,124 @@ env:
   DMXAPI_KEY: ${{ secrets.DMXAPI_KEY }}
   GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  BRIEFING_REPORT_DATE: ${{ inputs.report_date }}
   BRIEFING_PREVIEW_ONLY: ${{ inputs.preview_only && 'true' || 'false' }}
 
 jobs:
+  preflight:
+    name: Check report date and delivery
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - run: python -m pip install requests
+      - name: Check delivery record
+        id: check
+        env:
+          BRIEFING_STATE_TOKEN: ${{ github.token }}
+        run: python -m scheduler.daily_workflow preflight
+
   # ── Job 1：A股公告（CNINFO + AI 解析）────────────────────────
   a_share_announcements:
     name: A-Share Announcements (CNINFO)
+    needs: preflight
+    if: needs.preflight.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4.1.7
-      - uses: actions/setup-python@v5.0.0
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
           cache: 'pip'
       - run: pip install -r requirements.txt
       - name: Run A-share announcements
-        run: |
-          python -c "
-          import os
-          from scheduler.jobs import _job_fetch_and_parse
-          _job_fetch_and_parse(trigger_research=os.environ['BRIEFING_PREVIEW_ONLY'] != 'true')
-          "
+        run: python -m scheduler.daily_workflow announcements
 
   # ── Job 2：A股新闻（AKShare 东方财富）────────────────────────
   a_share_news:
     name: A-Share News (AKShare)
+    needs: preflight
+    if: needs.preflight.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4.1.7
-      - uses: actions/setup-python@v5.0.0
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
           cache: 'pip'
       - run: pip install -r requirements.txt
       - name: Run A-share news
-        run: |
-          python -c "
-          from scheduler.jobs import _job_daily_news_a_share
-          _job_daily_news_a_share()
-          "
+        run: python -m scheduler.daily_workflow a-share-news
 
   # ── Job 3：HK/US 文件（HKEX + SEC EDGAR）────────────────────
   hk_us_filings:
     name: HK/US Filings (HKEX + SEC)
+    needs: preflight
+    if: needs.preflight.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
       SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
     steps:
-      - uses: actions/checkout@v4.1.7
-      - uses: actions/setup-python@v5.0.0
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
           cache: 'pip'
       - run: pip install -r requirements.txt
       - name: Run HK/US filings
-        run: |
-          python -c "
-          from scheduler.jobs import _job_fetch_filings
-          _job_fetch_filings()
-          "
+        run: python -m scheduler.daily_workflow filings
 
   # ── Job 4：美股新闻（Finnhub）────────────────────────────────
   us_news:
     name: US News (Finnhub)
+    needs: preflight
+    if: needs.preflight.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
       FINNHUB_KEY: ${{ secrets.FINNHUB_KEY }}
     steps:
-      - uses: actions/checkout@v4.1.7
-      - uses: actions/setup-python@v5.0.0
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
           cache: 'pip'
       - run: pip install -r requirements.txt
       - name: Run US news
-        run: |
-          python -c "
-          from scheduler.jobs import _job_daily_news_us
-          _job_daily_news_us()
-          "
+        run: python -m scheduler.daily_workflow us-news
 
   # ── Job 5：每日简报（等所有数据 job 完成后发送）──────────────
   briefing:
     name: Send Daily Briefing
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    needs: [a_share_announcements, a_share_news, hk_us_filings, us_news]
+    needs: [preflight, a_share_announcements, a_share_news, hk_us_filings, us_news]
+    permissions:
+      contents: write
     # 即使某个数据 job 失败，仍发送简报（用已写入的数据）
-    if: always()
+    if: ${{ !cancelled() && needs.preflight.outputs.run == 'true' }}
     env:
+      BRIEFING_STATE_TOKEN: ${{ github.token }}
+      BRIEFING_COLLECTION_COMPLETE: ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'skipped') }}
       SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
-      FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
       SMTP_HOST: ${{ secrets.SMTP_HOST }}
       SMTP_PORT: ${{ secrets.SMTP_PORT }}
       SMTP_USER: ${{ secrets.SMTP_USER }}
@@ -123,16 +155,13 @@ jobs:
       BRIEFING_TO_EMAIL: ${{ secrets.BRIEFING_TO_EMAIL }}
       BRIEFING_FROM_EMAIL: ${{ secrets.BRIEFING_FROM_EMAIL }}
     steps:
-      - uses: actions/checkout@v4.1.7
-      - uses: actions/setup-python@v5.0.0
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
           cache: 'pip'
       - run: pip install -r requirements.txt
       - name: Send daily briefing
-        run: |
-          python -c "
-          import os
-          from scheduler.jobs import _job_daily_briefing
-          _job_daily_briefing(preview_only=os.environ['BRIEFING_PREVIEW_ONLY'] == 'true')
-          "
+        run: python -m scheduler.daily_workflow briefing

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import argparse
+from base64 import urlsafe_b64encode
 from datetime import datetime, time, timezone
+import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 from zoneinfo import ZoneInfo
 
@@ -22,13 +25,45 @@ RETRY = time(7, 30)
 ALERT = time(8, 45)
 DEADLINE = time(9, 30)
 DONE = {"accepted", "no_events"}
-WORKFLOW_API = f"https://api.github.com/repos/{REPOSITORY}/actions/workflows/{WORKFLOW}"
+GITHUB_API = "https://api.github.com"
+WORKFLOW_API = f"{GITHUB_API}/repos/{REPOSITORY}/actions/workflows/{WORKFLOW}"
+
+
+def jwt_segment(data: bytes) -> bytes:
+    return urlsafe_b64encode(data).rstrip(b"=")
+
+
+def app_jwt(client_id: str, key: Path) -> str:
+    now = int(datetime.now(timezone.utc).timestamp())
+    claims = json.dumps({"iat": now - 60, "exp": now + 540, "iss": client_id}).encode()
+    head = jwt_segment(b'{"alg":"RS256","typ":"JWT"}')
+    message = head + b"." + jwt_segment(claims)
+    signature = subprocess.run(
+        ["/usr/bin/openssl", "dgst", "-sha256", "-sign", str(key)],
+        input=message, stdout=subprocess.PIPE, check=True, timeout=10,
+    ).stdout
+    return (message + b"." + jwt_segment(signature)).decode("ascii")
+
+
+def installation_token(credential_dir: Path) -> str:
+    config = json.loads((credential_dir / "github-app.json").read_text(encoding="utf-8"))
+    installation_id = int(config["installation_id"])
+    jwt = app_jwt(config["client_id"], credential_dir / "github-app.pem")
+    response = requests.post(
+        f"{GITHUB_API}/app/installations/{installation_id}/access_tokens",
+        headers={"Authorization": f"Bearer {jwt}", "Accept": "application/vnd.github+json"},
+        json={"repositories": [REPOSITORY.split("/", 1)[1]],
+              "permissions": {"actions": "write", "contents": "read"}},
+        timeout=15,
+    )
+    response.raise_for_status()
+    return response.json()["token"]
 
 
 def state_token() -> str:
     credential_dir = os.environ.get("CREDENTIALS_DIRECTORY")
     if credential_dir:
-        return (Path(credential_dir) / "github-token").read_text(encoding="utf-8").strip()
+        return installation_token(Path(credential_dir))
     return os.environ["BRIEFING_STATE_TOKEN"]
 
 
